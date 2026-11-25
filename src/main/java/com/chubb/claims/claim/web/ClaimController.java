@@ -1,10 +1,12 @@
 package com.chubb.claims.claim.web;
 
+import com.chubb.claims.claim.dto.AssignClaimRequest;
 import com.chubb.claims.claim.dto.ClaimDetailResponse;
 import com.chubb.claims.claim.dto.ClaimSubmissionResponse;
 import com.chubb.claims.claim.dto.ClaimSummaryResponse;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
+import com.chubb.claims.claim.service.ClaimAssignmentService;
 import com.chubb.claims.claim.service.ClaimQueryService;
 import com.chubb.claims.claim.service.ClaimQueryService.ClaimWithDetails;
 import com.chubb.claims.claim.service.ClaimSubmissionService;
@@ -27,10 +29,13 @@ public class ClaimController {
 
     private final ClaimSubmissionService claimSubmissionService;
     private final ClaimQueryService claimQueryService;
+    private final ClaimAssignmentService claimAssignmentService;
 
-    public ClaimController(ClaimSubmissionService claimSubmissionService, ClaimQueryService claimQueryService) {
+    public ClaimController(ClaimSubmissionService claimSubmissionService, ClaimQueryService claimQueryService,
+                            ClaimAssignmentService claimAssignmentService) {
         this.claimSubmissionService = claimSubmissionService;
         this.claimQueryService = claimQueryService;
+        this.claimAssignmentService = claimAssignmentService;
     }
 
     @PostMapping
@@ -49,6 +54,13 @@ public class ClaimController {
 
     @GetMapping("/{id}")
     public ClaimDetailResponse getById(@PathVariable UUID id) {
+        ClaimWithDetails details = claimQueryService.getClaimDetail(id);
+        return ClaimViewMapper.toDetail(details.claim(), details.reserves(), details.notes(), details.viewerRole());
+    }
+
+    @PostMapping("/{id}/assign")
+    public ClaimDetailResponse assign(@PathVariable UUID id, @Valid @RequestBody AssignClaimRequest request) {
+        claimAssignmentService.assign(id, request.version());
         ClaimWithDetails details = claimQueryService.getClaimDetail(id);
         return ClaimViewMapper.toDetail(details.claim(), details.reserves(), details.notes(), details.viewerRole());
     }
