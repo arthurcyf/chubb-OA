@@ -1,5 +1,6 @@
 package com.chubb.claims.claim.web;
 
+import com.chubb.claims.claim.dto.ApproveClaimRequest;
 import com.chubb.claims.claim.dto.AssignClaimRequest;
 import com.chubb.claims.claim.dto.ClaimDetailResponse;
 import com.chubb.claims.claim.dto.ClaimSubmissionResponse;
@@ -98,6 +99,12 @@ public class ClaimController {
     @PutMapping("/{id}/reserves")
     public ClaimDetailResponse setReserve(@PathVariable UUID id, @Valid @RequestBody SetReserveRequest request) {
         reserveService.setReserve(id, request);
+        return detailResponse(id);
+    }
+
+    @PostMapping("/{id}/approve")
+    public ClaimDetailResponse approve(@PathVariable UUID id, @Valid @RequestBody ApproveClaimRequest request) {
+        claimTransitionService.approve(id, request);
         return detailResponse(id);
     }
 

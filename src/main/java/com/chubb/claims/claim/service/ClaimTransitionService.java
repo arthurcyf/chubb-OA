@@ -1,14 +1,20 @@
 package com.chubb.claims.claim.service;
 
+import com.chubb.claims.claim.dto.ApproveClaimRequest;
 import com.chubb.claims.claim.dto.RequestInfoRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.entity.ClaimStatusHistory;
+import com.chubb.claims.claim.entity.Handler;
 import com.chubb.claims.claim.entity.InformationRequest;
+import com.chubb.claims.claim.entity.ReserveEntry;
 import com.chubb.claims.claim.enums.ClaimStatus;
 import com.chubb.claims.claim.enums.InformationRequestStatus;
+import com.chubb.claims.claim.enums.ReserveType;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ClaimStatusHistoryRepository;
+import com.chubb.claims.claim.repository.HandlerRepository;
 import com.chubb.claims.claim.repository.InformationRequestRepository;
+import com.chubb.claims.claim.repository.ReserveEntryRepository;
 import com.chubb.claims.claim.statemachine.ClaimAction;
 import com.chubb.claims.claim.statemachine.ClaimStateMachine;
 import com.chubb.claims.claim.statemachine.TransitionGuardContext;
@@ -18,6 +24,7 @@ import com.chubb.claims.common.auth.Role;
 import com.chubb.claims.common.error.ConflictException;
 import com.chubb.claims.common.error.ForbiddenException;
 import com.chubb.claims.common.error.NotFoundException;
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -39,15 +46,21 @@ public class ClaimTransitionService {
     private final ClaimAccessGuard claimAccessGuard;
     private final ClaimStatusHistoryRepository statusHistoryRepository;
     private final InformationRequestRepository informationRequestRepository;
+    private final ReserveEntryRepository reserveEntryRepository;
+    private final HandlerRepository handlerRepository;
     private final Clock clock;
 
     public ClaimTransitionService(ClaimRepository claimRepository, ClaimAccessGuard claimAccessGuard,
                                    ClaimStatusHistoryRepository statusHistoryRepository,
-                                   InformationRequestRepository informationRequestRepository, Clock clock) {
+                                   InformationRequestRepository informationRequestRepository,
+                                   ReserveEntryRepository reserveEntryRepository, HandlerRepository handlerRepository,
+                                   Clock clock) {
         this.claimRepository = claimRepository;
         this.claimAccessGuard = claimAccessGuard;
         this.statusHistoryRepository = statusHistoryRepository;
         this.informationRequestRepository = informationRequestRepository;
+        this.reserveEntryRepository = reserveEntryRepository;
+        this.handlerRepository = handlerRepository;
         this.clock = clock;
     }
 
@@ -118,6 +131,37 @@ public class ClaimTransitionService {
             claim = claimRepository.save(claim);
             statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, now));
         }
+
+        return claim;
+    }
+
+    @Transactional
+    public Claim approve(UUID claimId, ApproveClaimRequest request) {
+        Actor actor = ActorContext.current();
+        Claim claim = loadClaim(claimId);
+        claimAccessGuard.assertOfficerOwnsClaim(claim, actor);
+        assertVersionMatches(claim, request.version());
+
+        BigDecimal reserveAmount = reserveEntryRepository.findCurrentReservesByClaimId(claimId).stream()
+                .filter(r -> r.getReserveType() == ReserveType.INDEMNITY)
+                .map(ReserveEntry::getAmount)
+                .findFirst()
+                .orElse(null);
+        BigDecimal reserveCap = claim.getSumInsured().subtract(claim.getExcess());
+
+        Handler actingHandler = handlerRepository.findByPartyId(actor.userId())
+                .orElseThrow(() -> new IllegalStateException("No handler record for actor " + actor.userId()));
+        boolean actingAsManager = actor.role() == Role.MANAGER;
+
+        TransitionGuardContext context = TransitionGuardContext.forApprove(reserveAmount, reserveCap,
+                actingHandler.getAuthorityLimit(), actingAsManager);
+
+        ClaimStatus fromStatus = claim.getStatus();
+        ClaimStatus toStatus = ClaimStateMachine.transition(fromStatus, ClaimAction.APPROVE, context);
+
+        claim.setStatus(toStatus);
+        claim = claimRepository.save(claim);
+        statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, clock.instant()));
 
         return claim;
     }
