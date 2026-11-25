@@ -1,0 +1,8 @@
+# Activated via SPRING_PROFILES_ACTIVE=docker when the app itself runs inside docker-compose.
+# Only the hostnames differ from application.yml (service names vs localhost) because the
+# app resolves other compose services by service name on the compose network.
+spring:
+  datasource:
+    url: jdbc:postgresql://postgres:5432/claims
+  kafka:
+    bootstrap-servers: kafka:9092
