@@ -72,7 +72,9 @@ Content-Type: application/json
 
 { "responseText": "Photos and a SGD 12,000 workshop quote are attached." }
 
-### 7. Handler sets the indemnity reserve (within the 49,500 cap and their 20,000 authority)
+### 7. Handler sets the indemnity reserve (within the 49,500 cap and their 20,000 authority).
+### Safe to re-send, and returns the claim's current version for step 8.
+# @name reserve
 PUT {{base}}/api/claims/{{claimId}}/reserves
 X-User-Id: {{handler}}
 X-Role: HANDLER
@@ -80,14 +82,14 @@ Content-Type: application/json
 
 { "reserveType": "INDEMNITY", "amount": 12000.00, "reason": "Workshop quote received." }
 
-### 8. Handler approves -> APPROVED (reserves don't bump the claim version, so reuse step 6's)
+### 8. Handler approves -> APPROVED
 # @name approve
 POST {{base}}/api/claims/{{claimId}}/approve
 X-User-Id: {{handler}}
 X-Role: HANDLER
 Content-Type: application/json
 
-{ "version": {{respond.response.body.$.version}} }
+{ "version": {{reserve.response.body.$.version}} }
 
 ### 9. Handler settles, full and final (amount must equal the indemnity reserve) -> SETTLED
 POST {{base}}/api/claims/{{claimId}}/settle
@@ -154,6 +156,7 @@ Content-Type: application/json
 { "reserveType": "INDEMNITY", "amount": 49500.01 }
 
 ### 17. Reserve within the cap but above the handler's 20,000 authority limit
+# @name reserve2
 PUT {{base}}/api/claims/{{claimId2}}/reserves
 X-User-Id: {{handler}}
 X-Role: HANDLER
@@ -167,7 +170,7 @@ X-User-Id: {{handler}}
 X-Role: HANDLER
 Content-Type: application/json
 
-{ "version": {{assign2.response.body.$.version}} }
+{ "version": {{reserve2.response.body.$.version}} }
 
 ### 19. ...but the manager can -> 200 APPROVED
 # @name approve2
@@ -176,7 +179,7 @@ X-User-Id: {{manager}}
 X-Role: MANAGER
 Content-Type: application/json
 
-{ "version": {{assign2.response.body.$.version}} }
+{ "version": {{reserve2.response.body.$.version}} }
 
 ### 20. Partial settlement is not allowed (full and final only) -> 422 SETTLEMENT_AMOUNT_MISMATCH
 POST {{base}}/api/claims/{{claimId2}}/settle
