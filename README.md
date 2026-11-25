@@ -61,7 +61,7 @@ outbox** relayed to **Kafka** for domain events, and **no separate read model** 
 query the OLTP tables directly through an isolated module).
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full picture: a sequence diagram of one state change,
-the event catalogue, transition guards, the data model and the deployment topology.
+the event catalogue, transition guards, the data model, and the reasoning behind each design decision.
 
 ```mermaid
 flowchart LR

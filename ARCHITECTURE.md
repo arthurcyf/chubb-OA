@@ -231,30 +231,6 @@ erDiagram
 - **`outbox` sits beside the domain tables**, not linked to them. It's keyed by `aggregate_id`, which keeps the
   outbox module generic.
 
-## Deployment
-
-```mermaid
-flowchart LR
-    host["Host machine<br/>browser · curl · IDE"]
-    subgraph compose["docker compose"]
-        app["app<br/>eclipse-temurin:21-jre<br/>:8080"]
-        pg[("postgres:16<br/>host :5433 → 5432")]
-        kafka{{"apache/kafka:3.8.0 · KRaft<br/>kafka:9092 inside compose<br/>localhost:29092 from host"}}
-    end
-    host -->|"HTTP :8080"| app
-    app -->|"postgres:5432"| pg
-    app -->|"kafka:9092"| kafka
-    host -.->|"IDE run: localhost:5433"| pg
-    host -.->|"IDE run: localhost:29092"| kafka
-```
-
-- **Inside compose**, the app uses the `docker` profile and reaches the other services by service name.
-- **From the IDE**, `application.yml` targets the host-mapped ports instead. Postgres sits on 5433 because 5432
-  was already taken on the development machine.
-- **Kafka** runs a single KRaft broker with topic auto-creation on, so `claims.claim-events` needs no
-  provisioning.
-- **Flyway** applies the schema and seed data on startup.
-
 ## Design decisions
 
 Each decision below covers the problem it solves, why this option won over the alternatives, what it costs,
