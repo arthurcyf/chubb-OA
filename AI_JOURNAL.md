@@ -110,3 +110,93 @@ for both its happy path and every documented failure path (wrong policyholder, u
 policy, expired policy, incident outside policy period, incident in the future, wrong
 role, missing fields, cross-claimant access, already-assigned, stale version) - not just
 unit-tested in isolation.
+
+## Phase 2 completion — reject, settle, withdraw
+
+**Gap found when picking up `SPECS_REMAINING_PHASES.md`:** the spec described Phase 2 as
+done, but only request-info / respond / reserve / approve had been built. The state
+machine and `TransitionGuardContext` already encoded reject/settle/withdraw, so the
+endpoints were added on top of them before starting Phase 3, which needs their events.
+
+**Decisions made during implementation:**
+- **Reject reason lives on the status-history row** as `"CODE: note"`, the same shape
+  as the seeded rejected claim, so no new column is needed. `reasonCode` is deliberately *not*
+  `@NotBlank` on the DTO, so the state machine's REJECT guard remains the single owner of
+  that rule (422 `REASON_REQUIRED`, not a 400).
+- **Settle** must equal the current indemnity reserve exactly (422
+  `SETTLEMENT_AMOUNT_MISMATCH`). It writes a `payment` row and appends a zero INDEMNITY
+  reserve entry (again matching the seeded settled claim), which is what makes the exposure
+  report's "current reserve = outstanding" true.
+- **Withdraw**: another claimant's claim reads as 404 (same non-enumeration rule as the
+  detail endpoint), and officers get 403 from the state-machine guard. Any OPEN information
+  requests are set to CANCELLED, since nobody will answer them on a withdrawn claim.
+
+## Phase 3 — outbox, Kafka relay, notification
+
+**Accepted as-is:** the envelope shape, the per-event payload fields, `FOR UPDATE SKIP
+LOCKED` batching, blocking on the send future for the broker ack, and at-least-once semantics.
+
+**Deviations from the spec, and why:**
+- **`ClaimEventRecorder` sits between the services and `OutboxWriter`.** The spec had
+  every service inject `OutboxWriter` and pass aggregate type/id/market each time. A
+  ten-line claim-module adapter removes that repetition, and `outbox` stays fully generic.
+- **Event payloads are one sealed interface of records** (`ClaimEvent`), and the event type
+  is the record's simple name, so the type string and the payload class can't drift apart.
+- **`OutboxWriter.append` is `@Transactional(propagation = MANDATORY)`.** The spec said
+  "no transaction annotation, must run in the caller's transaction". MANDATORY enforces
+  that instead of leaving it as a convention.
+- **The relay opens its transaction with `TransactionTemplate`**, not `@Transactional`
+  on the `@Scheduled` method. This removes any doubt about whether the scheduler invokes
+  through the proxy, since the row locks must span the whole batch. The send also has a
+  10s timeout, so a dead broker can't hold row locks indefinitely.
+- **The `headers` jsonb column is populated** (`eventType`, `market`) and published as
+  Kafka record headers, so consumers can filter without parsing the body.
+- **`InformationProvided` is emitted on every response**, even when other OPEN requests
+  keep the claim in AWAITING_INFO. The information was provided either way.
+
+## Phase 4 — reporting
+
+**Accepted as-is:** manager-only checks, `JdbcTemplate` with hand-written SQL, and the exposure
+and workload queries (two workload queries merged in Java).
+
+**Deviations from the spec, and why:**
+- **Performance cycle time = terminal status-history `occurred_at` minus `reported_at`**,
+  not `updated_at - created_at`. Seeded claims get `created_at`/`updated_at` from the
+  migration's `now()`, so the spec's formula reports roughly 0 days for every seeded closed claim.
+  `updated_at` would also silently move if a terminal claim row were ever touched again.
+  The history row is the actual, immutable closing moment.
+- **`openByStatus` is keyed by `String`, not `ClaimStatus`.** This keeps the reporting module
+  free of any compile-time dependency on claim-module types.
+- **Workload uses `COUNT(c.id)`, not `COUNT(*)`.** With the LEFT JOIN, `COUNT(*)` would
+  report 1 open claim for a handler who has none.
+- **Optional filters use `CAST(:p AS type) IS NULL`.** Postgres can't infer the type
+  of a bare null bind parameter, so the spec's `:market IS NULL` fails at runtime.
+- **The performance window is optional, with inclusive dates** that default to the last 30
+  days. The effective window is echoed in the response.
+
+## Phase 5 — integration test
+
+`ClaimLifecycleIntegrationTest` (Testcontainers Postgres 16 + `apache/kafka:3.8.0`, the
+same images as compose) covers the full happy path plus reject/withdraw guards,
+settlement mismatch, and reports against seed data.
+
+- **Version after the happy path is 5, not 6** as the spec guessed. Setting a reserve
+  never touches the claim row. History has 6 rows (submission + 5 transitions), as recounted.
+- **A ticking test `Clock`** (fixed start of 2026-11-25, +1s per read) replaces the system
+  clock. The seeded policy expires 2026-12-31, so a real clock would make the test fail from
+  January. A fixed clock would give every history/outbox row the same timestamp and
+  make the ordering assertions meaningless.
+- The Kafka leg is proven by an independent `KafkaConsumer` (unique group id) that reads
+  the topic and checks the full `ClaimSubmitted` / `ClaimSettled` envelopes, including that
+  `eventId` equals the outbox row id.
+
+**Verification performed:** `mvn test` passes 78/78. The `requests.http` flow was also
+replayed with curl against a fresh `docker compose up --build` stack. Every status
+and error code matched, all outbox rows were published, and the notification listener
+logged each event in order.
+
+## Phase 6 — README and requests.http
+
+`requests.http` uses VS Code REST Client named-request chaining (`{{assign.response.body.$.version}}`),
+so it runs top-to-bottom with no edits. IntelliJ's HTTP client uses a different
+response-handler syntax for chaining, so this file targets VS Code only.

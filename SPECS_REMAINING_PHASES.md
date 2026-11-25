@@ -1,4 +1,9 @@
-# Specs for remaining phases (not yet implemented)
+# Specs for remaining phases
+
+> **Status: implemented.** Phases 3-6 (plus the reject/settle/withdraw endpoints that
+> Phase 2 had not actually shipped) are now built and tested. Where the implementation
+> deliberately departs from this spec, the reason is in `AI_JOURNAL.md` under the matching
+> phase. Kept as the original design record.
 
 Phases 0-2 (skeleton, submit/queue/assign, state machine + all claim transitions +
 reserves) are implemented, tested, and verified against the running stack — see git log

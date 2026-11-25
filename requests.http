@@ -1,0 +1,236 @@
+### Claims platform walkthrough - VS Code "REST Client" syntax (named requests + chained
+### response variables). Runs top-to-bottom against a fresh `docker compose up --build`
+### stack with no manual edits. Seeded actors (fixed UUIDs from V2__seed_reference_data.sql):
+
+@base = http://localhost:8080
+# Rachel Koh - holder of SG-POL-0001 (SGD 50,000 sum insured, 500 excess -> reserve cap 49,500)
+@claimant = 40000000-0000-0000-0000-000000000001
+# Alice Tan - SG handler, authority limit SGD 20,000
+@handler = 10000000-0000-0000-0000-000000000001
+# Marcus Lee - SG manager, authority limit SGD 1,000,000
+@manager = 10000000-0000-0000-0000-000000000005
+
+# =====================================================================================
+# Happy path: submit -> queue -> assign -> request info -> respond -> reserve -> approve -> settle
+# =====================================================================================
+
+### 1. Claimant submits a claim -> 201
+# @name submit
+POST {{base}}/api/claims
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+Content-Type: application/json
+
+{
+  "policyNumber": "SG-POL-0001",
+  "incidentDate": "2026-11-20",
+  "lossDescription": "Rear bumper damaged by a reversing van.",
+  "lossLocation": "Orchard Road, Singapore"
+}
+
+@claimId = {{submit.response.body.$.id}}
+
+### 2. The new claim appears in the SUBMITTED work queue (sorted by SLA due date)
+GET {{base}}/api/work-queue?status=SUBMITTED&market=SG
+X-User-Id: {{handler}}
+X-Role: HANDLER
+
+### 3. Handler picks it up (self-assign) -> UNDER_ASSESSMENT
+# @name assign
+POST {{base}}/api/claims/{{claimId}}/assign
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "version": 0 }
+
+### 4. Handler requests more information -> AWAITING_INFO
+# @name requestInfo
+POST {{base}}/api/claims/{{claimId}}/request-info
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{
+  "question": "Please upload photos of the damage and the repair quote.",
+  "dueAt": "2026-12-10T00:00:00Z",
+  "version": {{assign.response.body.$.version}}
+}
+
+### 5. Claimant lists their open information requests
+# @name infoRequests
+GET {{base}}/api/claims/{{claimId}}/information-requests
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+
+### 6. Claimant responds -> auto-transitions back to UNDER_ASSESSMENT
+# @name respond
+POST {{base}}/api/claims/{{claimId}}/information-requests/{{infoRequests.response.body.$[0].id}}/response
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+Content-Type: application/json
+
+{ "responseText": "Photos and a SGD 12,000 workshop quote are attached." }
+
+### 7. Handler sets the indemnity reserve (within the 49,500 cap and their 20,000 authority)
+PUT {{base}}/api/claims/{{claimId}}/reserves
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "reserveType": "INDEMNITY", "amount": 12000.00, "reason": "Workshop quote received." }
+
+### 8. Handler approves -> APPROVED (reserves don't bump the claim version, so reuse step 6's)
+# @name approve
+POST {{base}}/api/claims/{{claimId}}/approve
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "version": {{respond.response.body.$.version}} }
+
+### 9. Handler settles, full and final (amount must equal the indemnity reserve) -> SETTLED
+POST {{base}}/api/claims/{{claimId}}/settle
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "amount": 12000.00, "reference": "PAY-SG-DEMO-0001", "version": {{approve.response.body.$.version}} }
+
+### 10. Claimant's view: no reserves (null), no internal notes
+GET {{base}}/api/claims/{{claimId}}
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+
+# =====================================================================================
+# Error shapes (RFC 7807 problem+json, each with a machine-readable "code")
+# =====================================================================================
+
+### 11. Missing auth headers -> 401 MISSING_AUTH_HEADERS
+GET {{base}}/api/claims/{{claimId}}
+
+### 12. Wrong role: a claimant can't approve -> 403 FORBIDDEN
+POST {{base}}/api/claims/{{claimId}}/approve
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+Content-Type: application/json
+
+{ "version": 0 }
+
+### 13. Second claim for the remaining error paths
+# @name submit2
+POST {{base}}/api/claims
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+Content-Type: application/json
+
+{ "policyNumber": "SG-POL-0001", "incidentDate": "2026-11-21", "lossDescription": "Windscreen cracked." }
+
+@claimId2 = {{submit2.response.body.$.id}}
+
+### 14. Assign it
+# @name assign2
+POST {{base}}/api/claims/{{claimId2}}/assign
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "version": 0 }
+
+### 15. Stale version: the claim is now at version 1 -> 409 STALE_VERSION
+POST {{base}}/api/claims/{{claimId2}}/request-info
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "question": "Anything?", "version": 0 }
+
+### 16. Reserve above the cap (sum insured 50,000 - excess 500) -> 422 RESERVE_EXCEEDS_CAP
+PUT {{base}}/api/claims/{{claimId2}}/reserves
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "reserveType": "INDEMNITY", "amount": 49500.01 }
+
+### 17. Reserve within the cap but above the handler's 20,000 authority limit
+PUT {{base}}/api/claims/{{claimId2}}/reserves
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "reserveType": "INDEMNITY", "amount": 30000.00 }
+
+### 18. Handler can't approve above their authority -> 422 AUTHORITY_LIMIT_EXCEEDED
+POST {{base}}/api/claims/{{claimId2}}/approve
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "version": {{assign2.response.body.$.version}} }
+
+### 19. ...but the manager can -> 200 APPROVED
+# @name approve2
+POST {{base}}/api/claims/{{claimId2}}/approve
+X-User-Id: {{manager}}
+X-Role: MANAGER
+Content-Type: application/json
+
+{ "version": {{assign2.response.body.$.version}} }
+
+### 20. Partial settlement is not allowed (full and final only) -> 422 SETTLEMENT_AMOUNT_MISMATCH
+POST {{base}}/api/claims/{{claimId2}}/settle
+X-User-Id: {{manager}}
+X-Role: MANAGER
+Content-Type: application/json
+
+{ "amount": 10000.00, "version": {{approve2.response.body.$.version}} }
+
+### 21. Third claim: the claimant withdraws it -> WITHDRAWN
+# @name submit3
+POST {{base}}/api/claims
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+Content-Type: application/json
+
+{ "policyNumber": "SG-POL-0001", "incidentDate": "2026-11-22", "lossDescription": "Wing mirror knocked off." }
+
+###
+POST {{base}}/api/claims/{{submit3.response.body.$.id}}/withdraw
+X-User-Id: {{claimant}}
+X-Role: CLAIMANT
+Content-Type: application/json
+
+{ "reason": "Repaired it myself.", "version": 0 }
+
+### 22. Reject requires a reason code -> 422 REASON_REQUIRED (seeded C2 is UNDER_ASSESSMENT with Alice)
+POST {{base}}/api/claims/60000000-0000-0000-0000-000000000002/reject
+X-User-Id: {{handler}}
+X-Role: HANDLER
+Content-Type: application/json
+
+{ "version": 0 }
+
+# =====================================================================================
+# Reports (manager only)
+# =====================================================================================
+
+### 23. Exposure per currency (optional ?market=&productType=)
+GET {{base}}/api/reports/exposure
+X-User-Id: {{manager}}
+X-Role: MANAGER
+
+### 24. Workload per handler (optional ?teamId=)
+GET {{base}}/api/reports/workload
+X-User-Id: {{manager}}
+X-Role: MANAGER
+
+### 25. Performance (optional ?teamId=&from=&to=, inclusive dates, default last 30 days)
+GET {{base}}/api/reports/performance?from=2026-07-01&to=2026-12-31
+X-User-Id: {{manager}}
+X-Role: MANAGER
+
+### 26. Reports are manager-only -> 403
+GET {{base}}/api/reports/exposure
+X-User-Id: {{handler}}
+X-Role: HANDLER
