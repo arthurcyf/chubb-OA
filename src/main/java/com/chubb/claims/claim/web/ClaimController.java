@@ -4,7 +4,9 @@ import com.chubb.claims.claim.dto.AssignClaimRequest;
 import com.chubb.claims.claim.dto.ClaimDetailResponse;
 import com.chubb.claims.claim.dto.ClaimSubmissionResponse;
 import com.chubb.claims.claim.dto.ClaimSummaryResponse;
+import com.chubb.claims.claim.dto.InformationRequestView;
 import com.chubb.claims.claim.dto.RequestInfoRequest;
+import com.chubb.claims.claim.dto.RespondToInformationRequestRequest;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.service.ClaimAssignmentService;
@@ -70,6 +72,20 @@ public class ClaimController {
     @PostMapping("/{id}/request-info")
     public ClaimDetailResponse requestInfo(@PathVariable UUID id, @Valid @RequestBody RequestInfoRequest request) {
         claimTransitionService.requestInfo(id, request);
+        return detailResponse(id);
+    }
+
+    @GetMapping("/{id}/information-requests")
+    public List<InformationRequestView> getInformationRequests(@PathVariable UUID id) {
+        return claimQueryService.getInformationRequests(id).stream()
+                .map(ClaimViewMapper::toInformationRequestView)
+                .toList();
+    }
+
+    @PostMapping("/{id}/information-requests/{reqId}/response")
+    public ClaimDetailResponse respondToInformationRequest(@PathVariable UUID id, @PathVariable UUID reqId,
+                                                             @Valid @RequestBody RespondToInformationRequestRequest request) {
+        claimTransitionService.respondToInformationRequest(id, reqId, request.responseText());
         return detailResponse(id);
     }
 

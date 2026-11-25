@@ -6,6 +6,7 @@ import com.chubb.claims.claim.entity.ClaimStatusHistory;
 import com.chubb.claims.claim.entity.Handler;
 import com.chubb.claims.claim.entity.InformationRequest;
 import com.chubb.claims.claim.enums.ClaimStatus;
+import com.chubb.claims.claim.enums.InformationRequestStatus;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ClaimStatusHistoryRepository;
 import com.chubb.claims.claim.repository.HandlerRepository;
@@ -20,6 +21,8 @@ import com.chubb.claims.common.error.ConflictException;
 import com.chubb.claims.common.error.ForbiddenException;
 import com.chubb.claims.common.error.NotFoundException;
 import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -65,6 +68,58 @@ public class ClaimTransitionService {
 
         informationRequestRepository.save(new InformationRequest(claimId, actor.userId(), request.question(), request.dueAt()));
         statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, clock.instant()));
+
+        return claim;
+    }
+
+    /**
+     * Marks the request ANSWERED and, if no other OPEN request remains on the claim,
+     * auto-transitions AWAITING_INFO -> UNDER_ASSESSMENT with the responder as actor.
+     * The full request list is fetched once up front and mutated/inspected in memory so
+     * the "any other OPEN request" check reflects this very update, with no reliance on
+     * query-after-write flush timing.
+     */
+    @Transactional
+    public Claim respondToInformationRequest(UUID claimId, UUID requestId, String responseText) {
+        Actor actor = ActorContext.current();
+        if (actor.role() != Role.CLAIMANT) {
+            throw new ForbiddenException("Only the claimant can respond to an information request.");
+        }
+
+        Claim claim = loadClaim(claimId);
+        if (!claim.getClaimantId().equals(actor.userId())) {
+            throw new NotFoundException("Claim not found: " + claimId);
+        }
+        if (claim.getStatus() != ClaimStatus.AWAITING_INFO) {
+            throw new ConflictException("CLAIM_NOT_AWAITING_INFO", "This claim is not currently awaiting information.");
+        }
+
+        List<InformationRequest> requests = informationRequestRepository.findByClaimIdOrderByCreatedAtAsc(claimId);
+        InformationRequest target = requests.stream()
+                .filter(r -> r.getId().equals(requestId))
+                .findFirst()
+                .orElseThrow(() -> new NotFoundException("Information request not found: " + requestId));
+
+        if (target.getStatus() != InformationRequestStatus.OPEN) {
+            throw new ConflictException("ALREADY_ANSWERED", "This information request has already been answered or cancelled.");
+        }
+
+        Instant now = clock.instant();
+        target.setStatus(InformationRequestStatus.ANSWERED);
+        target.setResponseText(responseText);
+        target.setRespondedAt(now);
+        informationRequestRepository.save(target);
+
+        boolean anyOtherOpen = requests.stream()
+                .anyMatch(r -> !r.getId().equals(requestId) && r.getStatus() == InformationRequestStatus.OPEN);
+
+        if (!anyOtherOpen) {
+            ClaimStatus fromStatus = claim.getStatus();
+            ClaimStatus toStatus = ClaimStateMachine.transition(fromStatus, ClaimAction.PROVIDE_INFO, TransitionGuardContext.none());
+            claim.setStatus(toStatus);
+            claim = claimRepository.save(claim);
+            statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, now));
+        }
 
         return claim;
     }

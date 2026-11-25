@@ -2,10 +2,12 @@ package com.chubb.claims.claim.web;
 
 import com.chubb.claims.claim.dto.ClaimDetailResponse;
 import com.chubb.claims.claim.dto.ClaimSummaryResponse;
+import com.chubb.claims.claim.dto.InformationRequestView;
 import com.chubb.claims.claim.dto.NoteView;
 import com.chubb.claims.claim.dto.ReserveView;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.entity.ClaimNote;
+import com.chubb.claims.claim.entity.InformationRequest;
 import com.chubb.claims.claim.entity.ReserveEntry;
 import com.chubb.claims.common.auth.Role;
 import java.util.List;
@@ -44,5 +46,10 @@ public final class ClaimViewMapper {
                 claim.getLossDescription(), claim.getLossLocation(), claim.getAssignedHandlerId(),
                 claim.getTeamId(), claim.getPriority(), claim.getSlaDueAt(), claim.getVersion(),
                 reserveViews, noteViews);
+    }
+
+    public static InformationRequestView toInformationRequestView(InformationRequest request) {
+        return new InformationRequestView(request.getId(), request.getQuestion(), request.getDueAt(),
+                request.getStatus(), request.getResponseText(), request.getRespondedAt(), request.getCreatedAt());
     }
 }
