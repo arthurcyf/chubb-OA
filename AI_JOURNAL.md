@@ -78,3 +78,35 @@ here):**
 checked against a real, running compose-hosted Postgres (`ddl-auto=validate`), including
 a full clean-slate `docker compose down -v && docker compose up -d --build` to confirm a
 fresh checkout boots unattended with seed data present.
+
+## Phase 1 — submit, queue, assign (commits 2aba8f1 .. 919d1fd)
+
+**Accepted as-is:** the endpoint shapes and status codes from the plan (404/409/422/403),
+the `version`-in-body optimistic-locking approach, and the claimant-view-hides-reserves/
+internal-notes rule.
+
+**Deferred, per the plan's own prioritization:** the idempotency key on `POST /claims`
+was the explicitly-flagged "cut first" item and nothing downstream depends on it, so it's
+skipped for now in favor of Phase 2 (state machine + the rest of the transition
+endpoints), which is higher-value with the time remaining. Revisit only if Phases 2-6 land
+with time to spare.
+
+**Decisions made during implementation:**
+- **A claimant requesting another claimant's claim by id gets 404, not 403** - standard
+  non-enumeration practice (don't confirm a resource exists to someone who can't see it).
+- **`reserves` is `null` (not `[]`) in the claimant's JSON view** when they're not allowed
+  to see it, so "hidden" and "empty" are visibly different states to API consumers.
+- **Work queue filtering uses one JPQL query with null-means-"don't-filter" predicates**,
+  not a `Specification` - four optional filters didn't justify a dynamic-query
+  abstraction. Sort is hardcoded to `sla_due_at` ascending; not client-selectable, since
+  the brief specifies the sort rather than offering a choice.
+- **Assign duplicates one transition rule that `ClaimStateMachine` will also encode in
+  Phase 2** (`SUBMITTED -> UNDER_ASSESSMENT`), flagged in `ClaimAssignmentService`'s class
+  doc to be refactored onto the state machine once it exists, so there's a single source
+  of truth for every transition rather than two.
+
+**Verification performed:** every endpoint was exercised against the live compose stack
+for both its happy path and every documented failure path (wrong policyholder, unknown
+policy, expired policy, incident outside policy period, incident in the future, wrong
+role, missing fields, cross-claimant access, already-assigned, stale version) - not just
+unit-tested in isolation.
