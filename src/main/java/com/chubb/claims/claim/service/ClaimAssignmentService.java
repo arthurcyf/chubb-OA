@@ -7,6 +7,9 @@ import com.chubb.claims.claim.enums.ClaimStatus;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ClaimStatusHistoryRepository;
 import com.chubb.claims.claim.repository.HandlerRepository;
+import com.chubb.claims.claim.statemachine.ClaimAction;
+import com.chubb.claims.claim.statemachine.ClaimStateMachine;
+import com.chubb.claims.claim.statemachine.TransitionGuardContext;
 import com.chubb.claims.common.auth.Actor;
 import com.chubb.claims.common.auth.ActorContext;
 import com.chubb.claims.common.auth.Role;
@@ -20,9 +23,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Self-assignment only ("an officer picks it up") - there is no endpoint for assigning a
- * claim to someone else. This duplicates the single SUBMITTED->UNDER_ASSESSMENT rule that
- * ClaimStateMachine will also encode once it lands in Phase 2; it'll be refactored to call
- * the state machine then so there's one source of truth for every transition.
+ * claim to someone else. Whether the transition is legal at all comes from
+ * ClaimStateMachine (one source of truth for the transition graph); assign still reports
+ * an illegal attempt as 409 ALREADY_ASSIGNED rather than the state machine's own 422
+ * INVALID_TRANSITION, because that's the status code the brief specifies for this endpoint.
  */
 @Service
 public class ClaimAssignmentService {
@@ -50,7 +54,7 @@ public class ClaimAssignmentService {
         Claim claim = claimRepository.findById(claimId)
                 .orElseThrow(() -> new NotFoundException("Claim not found: " + claimId));
 
-        if (claim.getStatus() != ClaimStatus.SUBMITTED) {
+        if (!ClaimStateMachine.canTransition(claim.getStatus(), ClaimAction.ASSIGN)) {
             throw new ConflictException("ALREADY_ASSIGNED",
                     "Claim is not awaiting assignment (current status: " + claim.getStatus() + ").");
         }
@@ -62,12 +66,15 @@ public class ClaimAssignmentService {
         Handler handler = handlerRepository.findByPartyId(actor.userId())
                 .orElseThrow(() -> new IllegalStateException("No handler record for actor " + actor.userId()));
 
-        claim.setStatus(ClaimStatus.UNDER_ASSESSMENT);
+        ClaimStatus fromStatus = claim.getStatus();
+        ClaimStatus toStatus = ClaimStateMachine.transition(fromStatus, ClaimAction.ASSIGN, TransitionGuardContext.none());
+
+        claim.setStatus(toStatus);
         claim.setAssignedHandlerId(handler.getId());
         claim = claimRepository.save(claim);
 
-        statusHistoryRepository.save(new ClaimStatusHistory(claim.getId(), ClaimStatus.SUBMITTED,
-                ClaimStatus.UNDER_ASSESSMENT, actor.userId(), null, clock.instant()));
+        statusHistoryRepository.save(new ClaimStatusHistory(claim.getId(), fromStatus, toStatus,
+                actor.userId(), null, clock.instant()));
 
         return claim;
     }
