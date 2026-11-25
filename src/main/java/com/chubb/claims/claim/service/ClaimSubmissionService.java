@@ -2,6 +2,8 @@ package com.chubb.claims.claim.service;
 
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
+import com.chubb.claims.claim.event.ClaimEvent;
+import com.chubb.claims.claim.event.ClaimEventRecorder;
 import com.chubb.claims.claim.entity.ClaimStatusHistory;
 import com.chubb.claims.claim.entity.Policy;
 import com.chubb.claims.claim.entity.Team;
@@ -33,16 +35,19 @@ public class ClaimSubmissionService {
     private final TeamRepository teamRepository;
     private final ClaimStatusHistoryRepository statusHistoryRepository;
     private final ClaimNumberGenerator claimNumberGenerator;
+    private final ClaimEventRecorder eventRecorder;
     private final Clock clock;
 
     public ClaimSubmissionService(PolicyRepository policyRepository, ClaimRepository claimRepository,
                                    TeamRepository teamRepository, ClaimStatusHistoryRepository statusHistoryRepository,
-                                   ClaimNumberGenerator claimNumberGenerator, Clock clock) {
+                                   ClaimNumberGenerator claimNumberGenerator, ClaimEventRecorder eventRecorder,
+                                   Clock clock) {
         this.policyRepository = policyRepository;
         this.claimRepository = claimRepository;
         this.teamRepository = teamRepository;
         this.statusHistoryRepository = statusHistoryRepository;
         this.claimNumberGenerator = claimNumberGenerator;
+        this.eventRecorder = eventRecorder;
         this.clock = clock;
     }
 
@@ -91,6 +96,9 @@ public class ClaimSubmissionService {
 
         statusHistoryRepository.save(new ClaimStatusHistory(claim.getId(), null, ClaimStatus.SUBMITTED,
                 actor.userId(), null, reportedAt));
+
+        eventRecorder.record(claim, new ClaimEvent.ClaimSubmitted(claim.getClaimNumber(), policy.getPolicyNumber(),
+                claim.getProductType().name(), ClaimEvent.money(claim.getSumInsured()), claim.getCurrency()));
 
         return claim;
     }

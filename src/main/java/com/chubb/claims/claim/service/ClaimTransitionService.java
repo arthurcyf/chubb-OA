@@ -1,19 +1,26 @@
 package com.chubb.claims.claim.service;
 
 import com.chubb.claims.claim.dto.ApproveClaimRequest;
+import com.chubb.claims.claim.dto.RejectClaimRequest;
 import com.chubb.claims.claim.dto.RequestInfoRequest;
+import com.chubb.claims.claim.dto.SettleClaimRequest;
+import com.chubb.claims.claim.dto.WithdrawClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.entity.ClaimStatusHistory;
 import com.chubb.claims.claim.entity.Handler;
 import com.chubb.claims.claim.entity.InformationRequest;
+import com.chubb.claims.claim.entity.Payment;
 import com.chubb.claims.claim.entity.ReserveEntry;
 import com.chubb.claims.claim.enums.ClaimStatus;
 import com.chubb.claims.claim.enums.InformationRequestStatus;
 import com.chubb.claims.claim.enums.ReserveType;
+import com.chubb.claims.claim.event.ClaimEvent;
+import com.chubb.claims.claim.event.ClaimEventRecorder;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ClaimStatusHistoryRepository;
 import com.chubb.claims.claim.repository.HandlerRepository;
 import com.chubb.claims.claim.repository.InformationRequestRepository;
+import com.chubb.claims.claim.repository.PaymentRepository;
 import com.chubb.claims.claim.repository.ReserveEntryRepository;
 import com.chubb.claims.claim.statemachine.ClaimAction;
 import com.chubb.claims.claim.statemachine.ClaimStateMachine;
@@ -21,6 +28,7 @@ import com.chubb.claims.claim.statemachine.TransitionGuardContext;
 import com.chubb.claims.common.auth.Actor;
 import com.chubb.claims.common.auth.ActorContext;
 import com.chubb.claims.common.auth.Role;
+import com.chubb.claims.common.error.BusinessRuleViolationException;
 import com.chubb.claims.common.error.ConflictException;
 import com.chubb.claims.common.error.ForbiddenException;
 import com.chubb.claims.common.error.NotFoundException;
@@ -36,8 +44,8 @@ import org.springframework.transaction.annotation.Transactional;
  * Hosts every transition that mutates an existing (already-assigned) claim: request-info,
  * respond-to-information-request, approve, reject, settle, withdraw. Grouped together
  * because they share the same claim-lookup / version-check / officer-ownership /
- * status-history-write shape - splitting each into its own service would just scatter
- * that shared shape across five files.
+ * status-history-write / outbox-event shape - splitting each into its own service would
+ * just scatter that shared shape across six files.
  */
 @Service
 public class ClaimTransitionService {
@@ -48,12 +56,15 @@ public class ClaimTransitionService {
     private final InformationRequestRepository informationRequestRepository;
     private final ReserveEntryRepository reserveEntryRepository;
     private final HandlerRepository handlerRepository;
+    private final PaymentRepository paymentRepository;
+    private final ClaimEventRecorder eventRecorder;
     private final Clock clock;
 
     public ClaimTransitionService(ClaimRepository claimRepository, ClaimAccessGuard claimAccessGuard,
                                    ClaimStatusHistoryRepository statusHistoryRepository,
                                    InformationRequestRepository informationRequestRepository,
                                    ReserveEntryRepository reserveEntryRepository, HandlerRepository handlerRepository,
+                                   PaymentRepository paymentRepository, ClaimEventRecorder eventRecorder,
                                    Clock clock) {
         this.claimRepository = claimRepository;
         this.claimAccessGuard = claimAccessGuard;
@@ -61,6 +72,8 @@ public class ClaimTransitionService {
         this.informationRequestRepository = informationRequestRepository;
         this.reserveEntryRepository = reserveEntryRepository;
         this.handlerRepository = handlerRepository;
+        this.paymentRepository = paymentRepository;
+        this.eventRecorder = eventRecorder;
         this.clock = clock;
     }
 
@@ -77,8 +90,12 @@ public class ClaimTransitionService {
         claim.setStatus(toStatus);
         claim = claimRepository.save(claim);
 
-        informationRequestRepository.save(new InformationRequest(claimId, actor.userId(), request.question(), request.dueAt()));
+        InformationRequest infoRequest = informationRequestRepository.save(
+                new InformationRequest(claimId, actor.userId(), request.question(), request.dueAt()));
         statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, clock.instant()));
+
+        eventRecorder.record(claim, new ClaimEvent.InformationRequested(infoRequest.getId(), infoRequest.getQuestion(),
+                infoRequest.getDueAt()));
 
         return claim;
     }
@@ -132,6 +149,9 @@ public class ClaimTransitionService {
             statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, now));
         }
 
+        // Emitted whether or not the claim transitioned: the information was provided either way.
+        eventRecorder.record(claim, new ClaimEvent.InformationProvided(requestId));
+
         return claim;
     }
 
@@ -142,11 +162,7 @@ public class ClaimTransitionService {
         claimAccessGuard.assertOfficerOwnsClaim(claim, actor);
         assertVersionMatches(claim, request.version());
 
-        BigDecimal reserveAmount = reserveEntryRepository.findCurrentReservesByClaimId(claimId).stream()
-                .filter(r -> r.getReserveType() == ReserveType.INDEMNITY)
-                .map(ReserveEntry::getAmount)
-                .findFirst()
-                .orElse(null);
+        BigDecimal reserveAmount = currentIndemnityReserve(claimId);
         BigDecimal reserveCap = claim.getSumInsured().subtract(claim.getExcess());
 
         Handler actingHandler = handlerRepository.findByPartyId(actor.userId())
@@ -163,7 +179,124 @@ public class ClaimTransitionService {
         claim = claimRepository.save(claim);
         statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, clock.instant()));
 
+        eventRecorder.record(claim, new ClaimEvent.ClaimApproved(ClaimEvent.money(reserveAmount), claim.getCurrency()));
+
         return claim;
+    }
+
+    /**
+     * The reason code is stored on the status-history row as "CODE: note" (same shape as the
+     * seeded rejected claim), so the audit trail carries the reason without a new column.
+     * reasonCode is deliberately not @NotBlank on the DTO: the state machine's REJECT guard
+     * is the single place that rule lives, and it reports 422 REASON_REQUIRED.
+     */
+    @Transactional
+    public Claim reject(UUID claimId, RejectClaimRequest request) {
+        Actor actor = ActorContext.current();
+        Claim claim = loadClaim(claimId);
+        claimAccessGuard.assertOfficerOwnsClaim(claim, actor);
+        assertVersionMatches(claim, request.version());
+
+        ClaimStatus fromStatus = claim.getStatus();
+        ClaimStatus toStatus = ClaimStateMachine.transition(fromStatus, ClaimAction.REJECT,
+                TransitionGuardContext.forReject(request.reasonCode()));
+
+        String reasonCode = request.reasonCode().trim();
+        String historyReason = request.note() == null || request.note().isBlank()
+                ? reasonCode
+                : reasonCode + ": " + request.note().trim();
+
+        claim.setStatus(toStatus);
+        claim = claimRepository.save(claim);
+        statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(),
+                historyReason, clock.instant()));
+
+        eventRecorder.record(claim, new ClaimEvent.ClaimRejected(reasonCode));
+
+        return claim;
+    }
+
+    /**
+     * Full-and-final settlement only: the paid amount must equal the current indemnity
+     * reserve exactly. Records the payment and appends a zero INDEMNITY reserve entry, so the
+     * claim's outstanding liability visibly drops to zero in the append-only reserve history.
+     */
+    @Transactional
+    public Claim settle(UUID claimId, SettleClaimRequest request) {
+        Actor actor = ActorContext.current();
+        Claim claim = loadClaim(claimId);
+        claimAccessGuard.assertOfficerOwnsClaim(claim, actor);
+        assertVersionMatches(claim, request.version());
+
+        ClaimStatus fromStatus = claim.getStatus();
+        ClaimStatus toStatus = ClaimStateMachine.transition(fromStatus, ClaimAction.SETTLE, TransitionGuardContext.none());
+
+        BigDecimal reserveAmount = currentIndemnityReserve(claimId);
+        if (reserveAmount == null || request.amount().compareTo(reserveAmount) != 0) {
+            throw new BusinessRuleViolationException("SETTLEMENT_AMOUNT_MISMATCH",
+                    "Settlement is full-and-final: the amount must equal the current indemnity reserve ("
+                            + (reserveAmount == null ? "none set" : reserveAmount.toPlainString()) + ").");
+        }
+
+        Instant now = clock.instant();
+        claim.setStatus(toStatus);
+        claim = claimRepository.save(claim);
+        paymentRepository.save(new Payment(claimId, request.amount(), claim.getCurrency(), request.reference(), now));
+        reserveEntryRepository.save(new ReserveEntry(claimId, ReserveType.INDEMNITY, BigDecimal.ZERO.setScale(2),
+                claim.getCurrency(), actor.userId(), "Full and final settlement paid.", now));
+        statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(), null, now));
+
+        eventRecorder.record(claim, new ClaimEvent.ClaimSettled(ClaimEvent.money(request.amount()), claim.getCurrency(),
+                ClaimEvent.money(BigDecimal.ZERO)));
+
+        return claim;
+    }
+
+    /**
+     * Claimant-only (enforced by the state machine's WITHDRAW guard, which reports 403 for
+     * officers). Another claimant's claim reads as 404, same non-enumeration rule as the
+     * detail endpoint. Any still-OPEN information requests are cancelled, since nobody will
+     * answer them on a withdrawn claim.
+     */
+    @Transactional
+    public Claim withdraw(UUID claimId, WithdrawClaimRequest request) {
+        Actor actor = ActorContext.current();
+        Claim claim = loadClaim(claimId);
+        boolean actorIsClaimant = actor.role() == Role.CLAIMANT;
+        if (actorIsClaimant && !claim.getClaimantId().equals(actor.userId())) {
+            throw new NotFoundException("Claim not found: " + claimId);
+        }
+        assertVersionMatches(claim, request.version());
+
+        ClaimStatus fromStatus = claim.getStatus();
+        ClaimStatus toStatus = ClaimStateMachine.transition(fromStatus, ClaimAction.WITHDRAW,
+                TransitionGuardContext.forWithdraw(actorIsClaimant));
+
+        Instant now = clock.instant();
+        claim.setStatus(toStatus);
+        claim = claimRepository.save(claim);
+
+        informationRequestRepository.findByClaimIdOrderByCreatedAtAsc(claimId).stream()
+                .filter(r -> r.getStatus() == InformationRequestStatus.OPEN)
+                .forEach(r -> {
+                    r.setStatus(InformationRequestStatus.CANCELLED);
+                    informationRequestRepository.save(r);
+                });
+
+        statusHistoryRepository.save(new ClaimStatusHistory(claimId, fromStatus, toStatus, actor.userId(),
+                request.reason(), now));
+
+        eventRecorder.record(claim, new ClaimEvent.ClaimWithdrawn(fromStatus.name()));
+
+        return claim;
+    }
+
+    private BigDecimal currentIndemnityReserve(UUID claimId) {
+        return reserveEntryRepository.findCurrentReservesByClaimId(claimId).stream()
+                .filter(r -> r.getReserveType() == ReserveType.INDEMNITY)
+                .map(ReserveEntry::getAmount)
+                .findFirst()
+                .orElse(null);
     }
 
     private Claim loadClaim(UUID claimId) {

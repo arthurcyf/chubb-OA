@@ -6,10 +6,13 @@ import com.chubb.claims.claim.dto.ClaimDetailResponse;
 import com.chubb.claims.claim.dto.ClaimSubmissionResponse;
 import com.chubb.claims.claim.dto.ClaimSummaryResponse;
 import com.chubb.claims.claim.dto.InformationRequestView;
+import com.chubb.claims.claim.dto.RejectClaimRequest;
 import com.chubb.claims.claim.dto.RequestInfoRequest;
 import com.chubb.claims.claim.dto.RespondToInformationRequestRequest;
 import com.chubb.claims.claim.dto.SetReserveRequest;
+import com.chubb.claims.claim.dto.SettleClaimRequest;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
+import com.chubb.claims.claim.dto.WithdrawClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.service.ClaimAssignmentService;
 import com.chubb.claims.claim.service.ClaimQueryService;
@@ -105,6 +108,24 @@ public class ClaimController {
     @PostMapping("/{id}/approve")
     public ClaimDetailResponse approve(@PathVariable UUID id, @Valid @RequestBody ApproveClaimRequest request) {
         claimTransitionService.approve(id, request);
+        return detailResponse(id);
+    }
+
+    @PostMapping("/{id}/reject")
+    public ClaimDetailResponse reject(@PathVariable UUID id, @Valid @RequestBody RejectClaimRequest request) {
+        claimTransitionService.reject(id, request);
+        return detailResponse(id);
+    }
+
+    @PostMapping("/{id}/settle")
+    public ClaimDetailResponse settle(@PathVariable UUID id, @Valid @RequestBody SettleClaimRequest request) {
+        claimTransitionService.settle(id, request);
+        return detailResponse(id);
+    }
+
+    @PostMapping("/{id}/withdraw")
+    public ClaimDetailResponse withdraw(@PathVariable UUID id, @Valid @RequestBody WithdrawClaimRequest request) {
+        claimTransitionService.withdraw(id, request);
         return detailResponse(id);
     }
 

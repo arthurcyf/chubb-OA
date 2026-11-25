@@ -5,6 +5,8 @@ import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.entity.ReserveEntry;
 import com.chubb.claims.claim.enums.ClaimStatus;
 import com.chubb.claims.claim.enums.ReserveType;
+import com.chubb.claims.claim.event.ClaimEvent;
+import com.chubb.claims.claim.event.ClaimEventRecorder;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ReserveEntryRepository;
 import com.chubb.claims.common.auth.Actor;
@@ -31,13 +33,15 @@ public class ReserveService {
     private final ClaimRepository claimRepository;
     private final ReserveEntryRepository reserveEntryRepository;
     private final ClaimAccessGuard claimAccessGuard;
+    private final ClaimEventRecorder eventRecorder;
     private final Clock clock;
 
     public ReserveService(ClaimRepository claimRepository, ReserveEntryRepository reserveEntryRepository,
-                           ClaimAccessGuard claimAccessGuard, Clock clock) {
+                           ClaimAccessGuard claimAccessGuard, ClaimEventRecorder eventRecorder, Clock clock) {
         this.claimRepository = claimRepository;
         this.reserveEntryRepository = reserveEntryRepository;
         this.claimAccessGuard = claimAccessGuard;
+        this.eventRecorder = eventRecorder;
         this.clock = clock;
     }
 
@@ -61,7 +65,12 @@ public class ReserveService {
                     "Reserve amount exceeds sum insured less excess.");
         }
 
-        return reserveEntryRepository.save(new ReserveEntry(claimId, request.reserveType(), request.amount(),
-                claim.getCurrency(), actor.userId(), request.reason(), clock.instant()));
+        ReserveEntry entry = reserveEntryRepository.save(new ReserveEntry(claimId, request.reserveType(),
+                request.amount(), claim.getCurrency(), actor.userId(), request.reason(), clock.instant()));
+
+        eventRecorder.record(claim, new ClaimEvent.ReserveChanged(entry.getReserveType().name(),
+                ClaimEvent.money(entry.getAmount()), entry.getCurrency()));
+
+        return entry;
     }
 }

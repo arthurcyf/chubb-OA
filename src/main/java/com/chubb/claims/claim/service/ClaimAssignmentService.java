@@ -4,6 +4,8 @@ import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.entity.ClaimStatusHistory;
 import com.chubb.claims.claim.entity.Handler;
 import com.chubb.claims.claim.enums.ClaimStatus;
+import com.chubb.claims.claim.event.ClaimEvent;
+import com.chubb.claims.claim.event.ClaimEventRecorder;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ClaimStatusHistoryRepository;
 import com.chubb.claims.claim.repository.HandlerRepository;
@@ -34,13 +36,16 @@ public class ClaimAssignmentService {
     private final ClaimRepository claimRepository;
     private final HandlerRepository handlerRepository;
     private final ClaimStatusHistoryRepository statusHistoryRepository;
+    private final ClaimEventRecorder eventRecorder;
     private final Clock clock;
 
     public ClaimAssignmentService(ClaimRepository claimRepository, HandlerRepository handlerRepository,
-                                   ClaimStatusHistoryRepository statusHistoryRepository, Clock clock) {
+                                   ClaimStatusHistoryRepository statusHistoryRepository, ClaimEventRecorder eventRecorder,
+                                   Clock clock) {
         this.claimRepository = claimRepository;
         this.handlerRepository = handlerRepository;
         this.statusHistoryRepository = statusHistoryRepository;
+        this.eventRecorder = eventRecorder;
         this.clock = clock;
     }
 
@@ -75,6 +80,8 @@ public class ClaimAssignmentService {
 
         statusHistoryRepository.save(new ClaimStatusHistory(claim.getId(), fromStatus, toStatus,
                 actor.userId(), null, clock.instant()));
+
+        eventRecorder.record(claim, new ClaimEvent.ClaimAssigned(handler.getId()));
 
         return claim;
     }
