@@ -44,3 +44,37 @@ not the full argument.
 ---
 
 _Entries below are appended at the end of each implementation phase, per the plan._
+
+## Phase 0 — project skeleton (commits 254fd91 .. 3b9dc03)
+
+**Accepted as-is:** Java 21 / Spring Boot 3.3.4 / Maven stack, package-by-module layout,
+the full V1 DDL from the plan (applied verbatim, one table/index at a time, verified
+against the running compose Postgres after every change), and the docker-compose
+topology (postgres + single-broker KRaft kafka + app).
+
+**Decisions made during implementation (not pre-specified in the plan, so recording them
+here):**
+- **No `@ManyToOne`/`@OneToMany` JPA associations** — every foreign key is a plain `UUID`
+  field (e.g. `Claim.policyId`, not `Claim.policy`). Avoids lazy-loading/proxy surprises
+  and keeps every query's scope explicit; the cost is callers doing their own lookups via
+  the related repository when they need the parent row.
+- **Lombok** (`@Getter`/`@Setter`/`@NoArgsConstructor` only, never `@Data`) on entities to
+  cut getter/setter boilerplate across 11 entities. Not used on DTOs — those stay plain
+  records.
+- **`currency CHAR(3)` needed `@JdbcTypeCode(SqlTypes.CHAR)`** on the Java field, not just
+  `columnDefinition`. Hibernate's schema validator derives the *expected* JDBC type from
+  the annotation, not from the DB — `columnDefinition = "CHAR(3)"` alone still expected
+  VARCHAR and failed validation against Postgres's actual `bpchar`. Worth remembering for
+  review: this is a genuine Hibernate quirk, not a design choice.
+- **`created_at`/`updated_at` are stamped in Java** (`@PrePersist`/`@PreUpdate` on a small
+  `Auditable` mapped superclass), not by a DB trigger — there's no trigger layer anywhere
+  else in this schema, so one trigger just for timestamps would be an inconsistent extra
+  mechanism to explain.
+- Seeded Postgres on host port 5433 instead of 5432 - a pre-existing local Postgres
+  instance (unrelated to this project) already held 5432 on this machine. Purely a local
+  dev-environment accommodation; noted here in case review environment differs.
+
+**Verification performed, not just assumed:** every migration and every entity was
+checked against a real, running compose-hosted Postgres (`ddl-auto=validate`), including
+a full clean-slate `docker compose down -v && docker compose up -d --build` to confirm a
+fresh checkout boots unattended with seed data present.
