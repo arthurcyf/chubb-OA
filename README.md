@@ -60,6 +60,9 @@ A **modular monolith**: synchronous REST for commands and queries, a **transacti
 outbox** relayed to **Kafka** for domain events, and **no separate read model** (reports
 query the OLTP tables directly through an isolated module).
 
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full picture: a sequence diagram of one state change,
+the event catalogue, transition guards, the data model and the deployment topology.
+
 ```mermaid
 flowchart LR
     subgraph actors["Demo actors"]
