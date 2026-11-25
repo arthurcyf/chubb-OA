@@ -3,13 +3,11 @@ package com.chubb.claims.claim.service;
 import com.chubb.claims.claim.dto.RequestInfoRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.entity.ClaimStatusHistory;
-import com.chubb.claims.claim.entity.Handler;
 import com.chubb.claims.claim.entity.InformationRequest;
 import com.chubb.claims.claim.enums.ClaimStatus;
 import com.chubb.claims.claim.enums.InformationRequestStatus;
 import com.chubb.claims.claim.repository.ClaimRepository;
 import com.chubb.claims.claim.repository.ClaimStatusHistoryRepository;
-import com.chubb.claims.claim.repository.HandlerRepository;
 import com.chubb.claims.claim.repository.InformationRequestRepository;
 import com.chubb.claims.claim.statemachine.ClaimAction;
 import com.chubb.claims.claim.statemachine.ClaimStateMachine;
@@ -38,16 +36,16 @@ import org.springframework.transaction.annotation.Transactional;
 public class ClaimTransitionService {
 
     private final ClaimRepository claimRepository;
-    private final HandlerRepository handlerRepository;
+    private final ClaimAccessGuard claimAccessGuard;
     private final ClaimStatusHistoryRepository statusHistoryRepository;
     private final InformationRequestRepository informationRequestRepository;
     private final Clock clock;
 
-    public ClaimTransitionService(ClaimRepository claimRepository, HandlerRepository handlerRepository,
+    public ClaimTransitionService(ClaimRepository claimRepository, ClaimAccessGuard claimAccessGuard,
                                    ClaimStatusHistoryRepository statusHistoryRepository,
                                    InformationRequestRepository informationRequestRepository, Clock clock) {
         this.claimRepository = claimRepository;
-        this.handlerRepository = handlerRepository;
+        this.claimAccessGuard = claimAccessGuard;
         this.statusHistoryRepository = statusHistoryRepository;
         this.informationRequestRepository = informationRequestRepository;
         this.clock = clock;
@@ -57,7 +55,7 @@ public class ClaimTransitionService {
     public Claim requestInfo(UUID claimId, RequestInfoRequest request) {
         Actor actor = ActorContext.current();
         Claim claim = loadClaim(claimId);
-        assertOfficerOwnsClaim(claim, actor);
+        claimAccessGuard.assertOfficerOwnsClaim(claim, actor);
         assertVersionMatches(claim, request.version());
 
         ClaimStatus fromStatus = claim.getStatus();
@@ -127,20 +125,6 @@ public class ClaimTransitionService {
     private Claim loadClaim(UUID claimId) {
         return claimRepository.findById(claimId)
                 .orElseThrow(() -> new NotFoundException("Claim not found: " + claimId));
-    }
-
-    /** CLAIMANT can never act here; a HANDLER must be the claim's own assigned handler; MANAGER can act on any claim. */
-    private void assertOfficerOwnsClaim(Claim claim, Actor actor) {
-        if (actor.role() == Role.CLAIMANT) {
-            throw new ForbiddenException("Only claims officers can act on this claim.");
-        }
-        if (actor.role() == Role.HANDLER) {
-            Handler handler = handlerRepository.findByPartyId(actor.userId())
-                    .orElseThrow(() -> new IllegalStateException("No handler record for actor " + actor.userId()));
-            if (!handler.getId().equals(claim.getAssignedHandlerId())) {
-                throw new ForbiddenException("This claim is not assigned to you.");
-            }
-        }
     }
 
     private void assertVersionMatches(Claim claim, Long expectedVersion) {

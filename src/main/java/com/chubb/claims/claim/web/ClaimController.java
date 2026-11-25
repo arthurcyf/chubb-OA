@@ -7,6 +7,7 @@ import com.chubb.claims.claim.dto.ClaimSummaryResponse;
 import com.chubb.claims.claim.dto.InformationRequestView;
 import com.chubb.claims.claim.dto.RequestInfoRequest;
 import com.chubb.claims.claim.dto.RespondToInformationRequestRequest;
+import com.chubb.claims.claim.dto.SetReserveRequest;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.service.ClaimAssignmentService;
@@ -14,6 +15,7 @@ import com.chubb.claims.claim.service.ClaimQueryService;
 import com.chubb.claims.claim.service.ClaimQueryService.ClaimWithDetails;
 import com.chubb.claims.claim.service.ClaimSubmissionService;
 import com.chubb.claims.claim.service.ClaimTransitionService;
+import com.chubb.claims.claim.service.ReserveService;
 import jakarta.validation.Valid;
 import java.net.URI;
 import java.util.List;
@@ -22,6 +24,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -35,13 +38,16 @@ public class ClaimController {
     private final ClaimQueryService claimQueryService;
     private final ClaimAssignmentService claimAssignmentService;
     private final ClaimTransitionService claimTransitionService;
+    private final ReserveService reserveService;
 
     public ClaimController(ClaimSubmissionService claimSubmissionService, ClaimQueryService claimQueryService,
-                            ClaimAssignmentService claimAssignmentService, ClaimTransitionService claimTransitionService) {
+                            ClaimAssignmentService claimAssignmentService, ClaimTransitionService claimTransitionService,
+                            ReserveService reserveService) {
         this.claimSubmissionService = claimSubmissionService;
         this.claimQueryService = claimQueryService;
         this.claimAssignmentService = claimAssignmentService;
         this.claimTransitionService = claimTransitionService;
+        this.reserveService = reserveService;
     }
 
     @PostMapping
@@ -86,6 +92,12 @@ public class ClaimController {
     public ClaimDetailResponse respondToInformationRequest(@PathVariable UUID id, @PathVariable UUID reqId,
                                                              @Valid @RequestBody RespondToInformationRequestRequest request) {
         claimTransitionService.respondToInformationRequest(id, reqId, request.responseText());
+        return detailResponse(id);
+    }
+
+    @PutMapping("/{id}/reserves")
+    public ClaimDetailResponse setReserve(@PathVariable UUID id, @Valid @RequestBody SetReserveRequest request) {
+        reserveService.setReserve(id, request);
         return detailResponse(id);
     }
 
