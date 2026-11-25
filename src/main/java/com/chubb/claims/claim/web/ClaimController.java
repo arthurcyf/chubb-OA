@@ -4,12 +4,14 @@ import com.chubb.claims.claim.dto.AssignClaimRequest;
 import com.chubb.claims.claim.dto.ClaimDetailResponse;
 import com.chubb.claims.claim.dto.ClaimSubmissionResponse;
 import com.chubb.claims.claim.dto.ClaimSummaryResponse;
+import com.chubb.claims.claim.dto.RequestInfoRequest;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.service.ClaimAssignmentService;
 import com.chubb.claims.claim.service.ClaimQueryService;
 import com.chubb.claims.claim.service.ClaimQueryService.ClaimWithDetails;
 import com.chubb.claims.claim.service.ClaimSubmissionService;
+import com.chubb.claims.claim.service.ClaimTransitionService;
 import jakarta.validation.Valid;
 import java.net.URI;
 import java.util.List;
@@ -30,12 +32,14 @@ public class ClaimController {
     private final ClaimSubmissionService claimSubmissionService;
     private final ClaimQueryService claimQueryService;
     private final ClaimAssignmentService claimAssignmentService;
+    private final ClaimTransitionService claimTransitionService;
 
     public ClaimController(ClaimSubmissionService claimSubmissionService, ClaimQueryService claimQueryService,
-                            ClaimAssignmentService claimAssignmentService) {
+                            ClaimAssignmentService claimAssignmentService, ClaimTransitionService claimTransitionService) {
         this.claimSubmissionService = claimSubmissionService;
         this.claimQueryService = claimQueryService;
         this.claimAssignmentService = claimAssignmentService;
+        this.claimTransitionService = claimTransitionService;
     }
 
     @PostMapping
@@ -54,13 +58,22 @@ public class ClaimController {
 
     @GetMapping("/{id}")
     public ClaimDetailResponse getById(@PathVariable UUID id) {
-        ClaimWithDetails details = claimQueryService.getClaimDetail(id);
-        return ClaimViewMapper.toDetail(details.claim(), details.reserves(), details.notes(), details.viewerRole());
+        return detailResponse(id);
     }
 
     @PostMapping("/{id}/assign")
     public ClaimDetailResponse assign(@PathVariable UUID id, @Valid @RequestBody AssignClaimRequest request) {
         claimAssignmentService.assign(id, request.version());
+        return detailResponse(id);
+    }
+
+    @PostMapping("/{id}/request-info")
+    public ClaimDetailResponse requestInfo(@PathVariable UUID id, @Valid @RequestBody RequestInfoRequest request) {
+        claimTransitionService.requestInfo(id, request);
+        return detailResponse(id);
+    }
+
+    private ClaimDetailResponse detailResponse(UUID id) {
         ClaimWithDetails details = claimQueryService.getClaimDetail(id);
         return ClaimViewMapper.toDetail(details.claim(), details.reserves(), details.notes(), details.viewerRole());
     }
