@@ -60,16 +60,89 @@ A **modular monolith**: synchronous REST for commands and queries, a **transacti
 outbox** relayed to **Kafka** for domain events, and **no separate read model** (reports
 query the OLTP tables directly through an isolated module).
 
+```mermaid
+flowchart LR
+    subgraph actors["Demo actors"]
+        C(["Claimant"])
+        H(["Handler"])
+        M(["Manager"])
+    end
+
+    subgraph app["claims-platform · Spring Boot · :8080"]
+        F["AuthStubFilter<br/>/api/*"]
+        subgraph reporting
+            R["Exposure · Workload · Performance<br/>manager only · JdbcTemplate SQL"]
+        end
+        subgraph claim
+            CTL["REST controllers<br/>/api/claims · /api/work-queue"]
+            SVC["Claim services<br/>@Transactional use cases"]
+            SM["ClaimStateMachine<br/>transition table + guards"]
+            REC["ClaimEventRecorder"]
+        end
+        subgraph outbox
+            W["OutboxWriter<br/>requires caller's transaction"]
+            RL["OutboxRelay<br/>@Scheduled every 1 s"]
+        end
+        subgraph notification
+            L["ClaimEventListener<br/>logs notify claimant"]
+        end
+    end
+
+    subgraph PG["PostgreSQL 16 · :5433"]
+        T[("claim · claim_status_history<br/>reserve_entry · payment<br/>information_request")]
+        O[("outbox")]
+    end
+
+    K{{"Kafka · :29092<br/>claims.claim-events<br/>key = claimId"}}
+
+    C & H & M -->|"X-User-Id + X-Role"| F
+    F --> CTL
+    F --> R
+    CTL --> SVC
+    SVC -->|validates| SM
+    SVC -->|"writes rows"| T
+    SVC -->|"appends event"| REC
+    REC --> W
+    W -->|"same DB transaction"| O
+    RL -->|"polls · FOR UPDATE SKIP LOCKED"| O
+    RL -->|"sends, waits for ack"| K
+    K -->|consumes| L
+    R -.->|"reads via SQL"| T
+
+    classDef hot stroke:#0a6c86,stroke-width:2px
+    class SVC,REC,W,O hot
 ```
-POST /api/claims/{id}/approve
-   └─ ClaimTransitionService  ── one DB transaction ──┐
-        ├─ ClaimStateMachine (pure Java guards)       │ claim row (+version)
-        ├─ claim_status_history                       │ history row
-        └─ ClaimEventRecorder → OutboxWriter          │ outbox row
-                                                      ┘
-OutboxRelay (@Scheduled, FOR UPDATE SKIP LOCKED) ── waits for ack ──▶ Kafka claims.claim-events
-                                                                         └─▶ ClaimEventListener (notification)
+
+The highlighted nodes are the transactional outbox: a claim change and its event row commit
+together or not at all, and the relay publishes afterwards on its own schedule, so a Kafka
+outage delays events but never blocks or loses a claim update. Delivery is at-least-once;
+consumers dedupe on `eventId`.
+
+### Claim lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> SUBMITTED: claimant submits
+    SUBMITTED --> UNDER_ASSESSMENT: assign
+    UNDER_ASSESSMENT --> AWAITING_INFO: request info
+    AWAITING_INFO --> UNDER_ASSESSMENT: claimant responds
+    UNDER_ASSESSMENT --> APPROVED: approve
+    APPROVED --> SETTLED: settle
+    UNDER_ASSESSMENT --> REJECTED: reject
+    SUBMITTED --> WITHDRAWN: claimant withdraws
+    UNDER_ASSESSMENT --> WITHDRAWN: claimant withdraws
+    AWAITING_INFO --> WITHDRAWN: claimant withdraws
+    SETTLED --> [*]
+    REJECTED --> [*]
+    WITHDRAWN --> [*]
 ```
+
+Guards on top of the transition table: **approve** needs a positive indemnity reserve within
+`sum insured − excess` and within the handler's authority limit (a manager can override);
+**settle** must pay exactly the current reserve; **reject** needs a reason code. Every officer
+action also checks the claim's `version`, so a stale edit returns `409 STALE_VERSION`.
+
+### Packages
 
 | Package | Purpose |
 |---|---|
