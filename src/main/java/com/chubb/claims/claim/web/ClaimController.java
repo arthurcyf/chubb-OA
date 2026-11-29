@@ -13,11 +13,11 @@ import com.chubb.claims.claim.dto.SetReserveRequest;
 import com.chubb.claims.claim.dto.SettleClaimRequest;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.dto.WithdrawClaimRequest;
-import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.service.ClaimAssignmentService;
 import com.chubb.claims.claim.service.ClaimQueryService;
 import com.chubb.claims.claim.service.ClaimQueryService.ClaimWithDetails;
 import com.chubb.claims.claim.service.ClaimSubmissionService;
+import com.chubb.claims.claim.service.ClaimSubmissionService.SubmissionResult;
 import com.chubb.claims.claim.service.ClaimTransitionService;
 import com.chubb.claims.claim.service.ReserveService;
 import jakarta.validation.Valid;
@@ -30,6 +30,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -54,11 +55,22 @@ public class ClaimController {
         this.reserveService = reserveService;
     }
 
+    /**
+     * An optional Idempotency-Key header makes retries safe: resending the same request with
+     * the same key returns the original 201 (marked Idempotent-Replayed: true) instead of
+     * creating a duplicate claim.
+     */
     @PostMapping
-    public ResponseEntity<ClaimSubmissionResponse> submit(@Valid @RequestBody SubmitClaimRequest request) {
-        Claim claim = claimSubmissionService.submit(request);
-        ClaimSubmissionResponse body = new ClaimSubmissionResponse(claim.getId(), claim.getClaimNumber(), claim.getStatus());
-        return ResponseEntity.created(URI.create("/api/claims/" + claim.getId())).body(body);
+    public ResponseEntity<ClaimSubmissionResponse> submit(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @Valid @RequestBody SubmitClaimRequest request) {
+        SubmissionResult result = claimSubmissionService.submit(request, idempotencyKey);
+        ClaimSubmissionResponse body = result.response();
+        ResponseEntity.BodyBuilder created = ResponseEntity.created(URI.create("/api/claims/" + body.id()));
+        if (result.replayed()) {
+            created.header("Idempotent-Replayed", "true");
+        }
+        return created.body(body);
     }
 
     @GetMapping

@@ -2,12 +2,14 @@ package com.chubb.claims;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.chubb.claims.common.idempotency.IdempotencyKeyCleanup;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.sql.Timestamp;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -15,6 +17,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -98,6 +106,12 @@ class ClaimLifecycleIntegrationTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private IdempotencyKeyCleanup idempotencyKeyCleanup;
+
+    @Autowired
+    private Clock clock;
 
     @Value("${claims.outbox.topic}")
     private String topic;
@@ -290,6 +304,124 @@ class ClaimLifecycleIntegrationTest {
         assertThat(performance.get("avgCycleDays").asDouble()).isBetween(13.0, 13.1);
     }
 
+    @Test
+    void retryWithTheSameIdempotencyKeyReplaysTheOriginalSubmission() {
+        String key = "it-" + UUID.randomUUID();
+        Map<String, Object> body = submitBody(POLICY, "Idempotent retry " + key);
+
+        ResponseEntity<JsonNode> first = submitWithKey(CLAIMANT_1, key, body);
+        ResponseEntity<JsonNode> retry = submitWithKey(CLAIMANT_1, key, body);
+
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(retry.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(retry.getBody()).isEqualTo(first.getBody());
+        assertThat(retry.getHeaders().getLocation()).isEqualTo(first.getHeaders().getLocation());
+        assertThat(first.getHeaders().containsKey("Idempotent-Replayed")).isFalse();
+        assertThat(retry.getHeaders().getFirst("Idempotent-Replayed")).isEqualTo("true");
+
+        // One claim, one history row, one event: the retry did no work.
+        String claimId = first.getBody().get("id").asText();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM claim WHERE loss_description = ?", Integer.class,
+                body.get("lossDescription"))).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM claim_status_history WHERE claim_id = ?::uuid",
+                Integer.class, claimId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM outbox WHERE aggregate_id = ?::uuid", Integer.class,
+                claimId)).isEqualTo(1);
+
+        // Same key, different request: refused rather than replaying the wrong claim.
+        ResponseEntity<JsonNode> reused = submitWithKey(CLAIMANT_1, key, submitBody(POLICY, "Something else"));
+        assertThat(reused.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(reused.getBody().get("code").asText()).isEqualTo("IDEMPOTENCY_KEY_REUSED");
+
+        // Same key from a different claimant: keys are scoped per caller, so it's a new claim.
+        ResponseEntity<JsonNode> otherClaimant = submitWithKey(CLAIMANT_2, key,
+                submitBody("SG-POL-0003", "Other claimant " + key));
+        assertThat(otherClaimant.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(otherClaimant.getBody().get("id").asText()).isNotEqualTo(claimId);
+        assertThat(otherClaimant.getHeaders().containsKey("Idempotent-Replayed")).isFalse();
+    }
+
+    @Test
+    void failedSubmissionDoesNotUseUpTheIdempotencyKey() {
+        String key = "it-" + UUID.randomUUID();
+
+        // Incident after the policy ends (2026-12-31): rejected, and the key row rolls back with it.
+        Map<String, Object> invalid = new HashMap<>(submitBody(POLICY, "Fixed on retry " + key));
+        invalid.put("incidentDate", "2027-01-15");
+        ResponseEntity<JsonNode> rejected = submitWithKey(CLAIMANT_1, key, invalid);
+        assertThat(rejected.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM idempotency_key WHERE key = ?", Integer.class, key))
+                .isZero();
+
+        // The corrected request with the same key goes through as a fresh submission.
+        ResponseEntity<JsonNode> accepted = submitWithKey(CLAIMANT_1, key, submitBody(POLICY, "Fixed on retry " + key));
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(accepted.getHeaders().containsKey("Idempotent-Replayed")).isFalse();
+
+        ResponseEntity<JsonNode> tooLong = submitWithKey(CLAIMANT_1, "k".repeat(101), submitBody(POLICY, "Long key"));
+        assertThat(tooLong.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(tooLong.getBody().get("code").asText()).isEqualTo("INVALID_IDEMPOTENCY_KEY");
+    }
+
+    @Test
+    void concurrentRetriesWithTheSameIdempotencyKeyCreateOneClaim() throws Exception {
+        String key = "it-" + UUID.randomUUID();
+        Map<String, Object> body = submitBody(POLICY, "Concurrent retry " + key);
+        int attempts = 4;
+
+        ExecutorService pool = Executors.newFixedThreadPool(attempts);
+        try {
+            CountDownLatch start = new CountDownLatch(1);
+            Callable<ResponseEntity<JsonNode>> attempt = () -> {
+                start.await();
+                return submitWithKey(CLAIMANT_1, key, body);
+            };
+            List<Future<ResponseEntity<JsonNode>>> futures = new ArrayList<>();
+            for (int i = 0; i < attempts; i++) {
+                futures.add(pool.submit(attempt));
+            }
+            start.countDown();
+
+            List<String> claimIds = new ArrayList<>();
+            int replayed = 0;
+            for (Future<ResponseEntity<JsonNode>> future : futures) {
+                ResponseEntity<JsonNode> response = future.get(30, TimeUnit.SECONDS);
+                assertThat(response.getStatusCode()).as("response body: %s", response.getBody())
+                        .isEqualTo(HttpStatus.CREATED);
+                claimIds.add(response.getBody().get("id").asText());
+                if ("true".equals(response.getHeaders().getFirst("Idempotent-Replayed"))) {
+                    replayed++;
+                }
+            }
+
+            assertThat(claimIds).containsOnly(claimIds.get(0));
+            assertThat(replayed).isEqualTo(attempts - 1);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM claim WHERE loss_description = ?", Integer.class,
+                    body.get("lossDescription"))).isEqualTo(1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void cleanupDeletesIdempotencyKeysOlderThan24Hours() {
+        UUID claimant = UUID.fromString(CLAIMANT_1);
+        String expiredKey = "it-expired-" + UUID.randomUUID();
+        String liveKey = "it-live-" + UUID.randomUUID();
+        Instant now = clock.instant();
+        String insert = "INSERT INTO idempotency_key (user_id, key, request_hash, response_status, response_body, "
+                + "created_at) VALUES (?, ?, 'hash', 201, '{}'::jsonb, ?)";
+        jdbc.update(insert, claimant, expiredKey, Timestamp.from(now.minus(Duration.ofHours(25))));
+        jdbc.update(insert, claimant, liveKey, Timestamp.from(now.minus(Duration.ofHours(23))));
+
+        assertThat(idempotencyKeyCleanup.purgeExpired()).isGreaterThanOrEqualTo(1);
+
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM idempotency_key WHERE key = ?", Integer.class,
+                expiredKey)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM idempotency_key WHERE key = ?", Integer.class,
+                liveKey)).isEqualTo(1);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private String submitClaim() {
@@ -297,6 +429,19 @@ class ClaimLifecycleIntegrationTest {
                 Map.of("policyNumber", POLICY, "incidentDate", "2026-11-24", "lossDescription", "Minor dent."));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         return response.getBody().get("id").asText();
+    }
+
+    private static Map<String, Object> submitBody(String policyNumber, String lossDescription) {
+        return Map.of("policyNumber", policyNumber, "incidentDate", "2026-11-24", "lossDescription", lossDescription);
+    }
+
+    private ResponseEntity<JsonNode> submitWithKey(String claimantId, String idempotencyKey, Object body) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("X-User-Id", claimantId);
+        headers.set("X-Role", "CLAIMANT");
+        headers.set("Idempotency-Key", idempotencyKey);
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return rest.exchange("/api/claims", HttpMethod.POST, new HttpEntity<>(body, headers), JsonNode.class);
     }
 
     private ResponseEntity<JsonNode> call(HttpMethod method, String path, String userId, String role, Object body) {

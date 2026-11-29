@@ -1,5 +1,6 @@
 package com.chubb.claims.claim.service;
 
+import com.chubb.claims.claim.dto.ClaimSubmissionResponse;
 import com.chubb.claims.claim.dto.SubmitClaimRequest;
 import com.chubb.claims.claim.entity.Claim;
 import com.chubb.claims.claim.event.ClaimEvent;
@@ -19,9 +20,11 @@ import com.chubb.claims.common.auth.Role;
 import com.chubb.claims.common.error.BusinessRuleViolationException;
 import com.chubb.claims.common.error.ForbiddenException;
 import com.chubb.claims.common.error.NotFoundException;
+import com.chubb.claims.common.idempotency.IdempotencyStore;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -29,6 +32,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class ClaimSubmissionService {
 
     private static final int SLA_BUSINESS_DAYS = 10;
+    private static final String SUBMIT_OPERATION = "POST /api/claims";
 
     private final PolicyRepository policyRepository;
     private final ClaimRepository claimRepository;
@@ -36,28 +40,59 @@ public class ClaimSubmissionService {
     private final ClaimStatusHistoryRepository statusHistoryRepository;
     private final ClaimNumberGenerator claimNumberGenerator;
     private final ClaimEventRecorder eventRecorder;
+    private final IdempotencyStore idempotencyStore;
     private final Clock clock;
 
     public ClaimSubmissionService(PolicyRepository policyRepository, ClaimRepository claimRepository,
                                    TeamRepository teamRepository, ClaimStatusHistoryRepository statusHistoryRepository,
                                    ClaimNumberGenerator claimNumberGenerator, ClaimEventRecorder eventRecorder,
-                                   Clock clock) {
+                                   IdempotencyStore idempotencyStore, Clock clock) {
         this.policyRepository = policyRepository;
         this.claimRepository = claimRepository;
         this.teamRepository = teamRepository;
         this.statusHistoryRepository = statusHistoryRepository;
         this.claimNumberGenerator = claimNumberGenerator;
         this.eventRecorder = eventRecorder;
+        this.idempotencyStore = idempotencyStore;
         this.clock = clock;
     }
 
+    /** The response to return, and whether it was replayed from an earlier request with the same key. */
+    public record SubmissionResult(ClaimSubmissionResponse response, boolean replayed) {
+    }
+
+    /**
+     * Submits a claim. With an idempotency key, a retry of a request that already succeeded
+     * returns the original response instead of creating a second claim. The key row, the
+     * claim, its history row and its outbox event all commit in this one transaction.
+     *
+     * @param idempotencyKey the client's Idempotency-Key header, or null if it sent none
+     */
     @Transactional
-    public Claim submit(SubmitClaimRequest request) {
+    public SubmissionResult submit(SubmitClaimRequest request, String idempotencyKey) {
         Actor actor = ActorContext.current();
         if (actor.role() != Role.CLAIMANT) {
             throw new ForbiddenException("Only claimants can submit claims.");
         }
 
+        if (idempotencyKey == null) {
+            return new SubmissionResult(createClaim(actor, request), false);
+        }
+
+        IdempotencyStore.validateKey(idempotencyKey);
+        String requestHash = idempotencyStore.hash(SUBMIT_OPERATION, request);
+        if (!idempotencyStore.tryReserve(actor.userId(), idempotencyKey, requestHash)) {
+            ClaimSubmissionResponse original = idempotencyStore.replay(actor.userId(), idempotencyKey, requestHash,
+                    ClaimSubmissionResponse.class);
+            return new SubmissionResult(original, true);
+        }
+
+        ClaimSubmissionResponse response = createClaim(actor, request);
+        idempotencyStore.complete(actor.userId(), idempotencyKey, HttpStatus.CREATED.value(), response);
+        return new SubmissionResult(response, false);
+    }
+
+    private ClaimSubmissionResponse createClaim(Actor actor, SubmitClaimRequest request) {
         Policy policy = policyRepository.findByPolicyNumber(request.policyNumber())
                 .orElseThrow(() -> new NotFoundException("Policy not found: " + request.policyNumber()));
 
@@ -100,6 +135,6 @@ public class ClaimSubmissionService {
         eventRecorder.record(claim, new ClaimEvent.ClaimSubmitted(claim.getClaimNumber(), policy.getPolicyNumber(),
                 claim.getProductType().name(), ClaimEvent.money(claim.getSumInsured()), claim.getCurrency()));
 
-        return claim;
+        return new ClaimSubmissionResponse(claim.getId(), claim.getClaimNumber(), claim.getStatus());
     }
 }

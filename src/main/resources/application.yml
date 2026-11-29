@@ -50,3 +50,7 @@ claims:
     relay:
       poll-interval-ms: 1000
       batch-size: 100
+  idempotency:
+    # How long a key protects against duplicates. A retry after this window is treated as new.
+    retention: 24h
+    cleanup-interval-ms: 3600000

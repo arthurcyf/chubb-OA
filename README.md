@@ -163,7 +163,7 @@ action also checks the claim's `version`, so a stale edit returns `409 STALE_VER
 
 | Method | Path | Who |
 |---|---|---|
-| `POST` | `/api/claims` | claimant |
+| `POST` | `/api/claims` (optional `Idempotency-Key` header) | claimant |
 | `GET` | `/api/claims?mine=true` | claimant (own claims) |
 | `GET` | `/api/claims/{id}` | claimant (own), officers |
 | `GET` | `/api/work-queue?status=&market=&productType=&assigned=me\|unassigned` | officers |
@@ -176,11 +176,18 @@ action also checks the claim's `version`, so a stale edit returns `409 STALE_VER
 | `POST` | `/api/claims/{id}/withdraw` | claimant |
 | `GET` | `/api/reports/exposure` · `/workload` · `/performance` | manager |
 
+Claim submission accepts an optional `Idempotency-Key` header (1 to 100 characters, scoped to the
+caller). Retrying with the same key and body returns the original `201` with
+`Idempotent-Replayed: true` instead of creating a second claim. The same key with a different body
+returns `422 IDEMPOTENCY_KEY_REUSED`. A failed submission doesn't keep the key, so the client can fix
+the request and retry with it. Keys are kept for 24 hours (`claims.idempotency.retention`); an hourly
+job deletes older ones, after which the same key counts as a new request.
+
 Errors are `application/problem+json` with a machine-readable `code`: 400 validation,
 401 missing auth headers, 403 wrong role/ownership, 404 not found (also used for another
 claimant's claim), 409 `STALE_VERSION` / `ALREADY_ASSIGNED`, and 422 for business rules
 (`INVALID_TRANSITION`, `RESERVE_EXCEEDS_CAP`, `AUTHORITY_LIMIT_EXCEEDED`,
-`SETTLEMENT_AMOUNT_MISMATCH`, `REASON_REQUIRED`, ...).
+`SETTLEMENT_AMOUNT_MISMATCH`, `REASON_REQUIRED`, `IDEMPOTENCY_KEY_REUSED`, ...).
 
 ### Events
 
