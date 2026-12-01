@@ -30,21 +30,26 @@ flowchart LR
             SM["ClaimStateMachine<br/>transition table + guards"]
             REC["ClaimEventRecorder"]
         end
+        subgraph idempotency["common · idempotency"]
+            IS["IdempotencyStore<br/>requires caller's transaction"]
+            IC["IdempotencyKeyCleanup<br/>@Scheduled hourly"]
+        end
         subgraph outbox
             W["OutboxWriter<br/>requires caller's transaction"]
-            RL["OutboxRelay<br/>@Scheduled every 1 s"]
+            RL["OutboxRelay<br/>@Scheduled, 1 s after each run"]
         end
         subgraph notification
             L["ClaimEventListener<br/>logs notify claimant"]
         end
     end
 
-    subgraph PG["PostgreSQL 16 · :5433"]
-        T[("claim · claim_status_history<br/>reserve_entry · payment<br/>information_request")]
+    subgraph PG["PostgreSQL 16 · host :5433 · in compose postgres:5432"]
+        T[("domain tables<br/>claim · claim_status_history · reserve_entry<br/>payment · information_request · policy<br/>party · handler · team · document · claim_note")]
+        I[("idempotency_key")]
         O[("outbox")]
     end
 
-    K{{"Kafka · :29092<br/>claims.claim-events<br/>key = claimId"}}
+    K{{"Kafka · host :29092 · in compose kafka:9092<br/>claims.claim-events<br/>key = claimId"}}
 
     C & H & M -->|"X-User-Id + X-Role"| F
     F --> CTL
@@ -52,6 +57,9 @@ flowchart LR
     CTL --> SVC
     SVC -->|validates| SM
     SVC -->|"writes rows"| T
+    SVC -->|"submission with Idempotency-Key"| IS
+    IS -->|"same DB transaction"| I
+    IC -->|"deletes keys older than 24 h"| I
     SVC -->|"appends event"| REC
     REC --> W
     W -->|"same DB transaction"| O
@@ -72,7 +80,7 @@ loses a claim update.
 
 | Package | Responsibility | Talks to |
 |---|---|---|
-| `common` | Stub auth (`ActorContext`), RFC 7807 errors, `Clock`, business-day maths, shared enums | Used by every module |
+| `common` | Stub auth (`ActorContext`), RFC 7807 errors, `Clock`, business-day maths, shared enums, idempotency keys (`IdempotencyStore`, `IdempotencyKeyCleanup`) | Used by every module. Idempotency writes the `idempotency_key` table |
 | `claim` | Claim lifecycle: REST controllers, services, state machine, JPA entities, event payloads | Postgres (JPA), `outbox` (via `ClaimEventRecorder`) |
 | `outbox` | Generic transactional outbox: `OutboxWriter`, `OutboxRelay`. Knows nothing about claims | Postgres `outbox` table, Kafka |
 | `notification` | Kafka consumer standing in for claimant notifications | Kafka only |
@@ -85,14 +93,16 @@ Module boundaries are enforced by dependency direction, not by convention:
 
 ## Anatomy of a state change
 
-One `approve` call, end to end. The shaded block is the single database transaction. Everything after the
-response is asynchronous.
+One `approve` call, end to end. The shaded block is the single database transaction: `approve` is
+`@Transactional`, so every read, check and write in it runs inside that block, and a request that fails any
+check rolls back and writes nothing. Everything after the response is asynchronous.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor H as Handler
     participant F as AuthStubFilter
+    participant C as ClaimController
     participant S as ClaimTransitionService
     participant SM as ClaimStateMachine
     participant DB as PostgreSQL
@@ -101,19 +111,24 @@ sequenceDiagram
     participant L as ClaimEventListener
 
     H->>F: POST /api/claims/{id}/approve (version)
-    F->>S: approve(id, request) with actor set
-    S->>DB: load claim and current INDEMNITY reserve
-    S->>SM: transition(UNDER_ASSESSMENT, APPROVE, guards)
-    SM-->>S: APPROVED (or 422 with a rule code)
+    F->>C: caller from X-User-Id / X-Role stored in ActorContext
+    C->>S: approve(id, request)
     rect rgba(10, 108, 134, 0.12)
-        Note over S,DB: one DB transaction
-        S->>DB: UPDATE claim (version + 1)
+        Note over S,DB: one DB transaction · any failure rolls it all back
+        S->>DB: load claim
+        S->>S: ClaimAccessGuard: assigned handler or manager (else 403)
+        S->>S: request version = claim version (else 409 STALE_VERSION)
+        S->>DB: load current INDEMNITY reserve and acting handler's authority limit
+        S->>SM: transition(UNDER_ASSESSMENT, APPROVE, guards)
+        SM-->>S: APPROVED (or 422 with a rule code)
+        S->>DB: UPDATE claim SET version + 1 WHERE version unchanged (@Version)
         S->>DB: INSERT claim_status_history
         S->>DB: INSERT outbox (ClaimApproved envelope)
     end
-    S-->>H: 200 claim detail
+    S-->>C: updated claim
+    C-->>H: 200 claim detail
 
-    loop every 1 s
+    loop 1 s after each run
         R->>DB: lock unpublished batch (FOR UPDATE SKIP LOCKED)
         R->>K: send envelope, key = claimId
         K-->>R: ack
