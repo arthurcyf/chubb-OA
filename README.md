@@ -319,21 +319,26 @@ flowchart LR
             SM["ClaimStateMachine<br/>transition table + guards"]
             REC["ClaimEventRecorder"]
         end
+        subgraph idempotency["common · idempotency"]
+            IS["IdempotencyStore<br/>requires caller's transaction"]
+            IC["IdempotencyKeyCleanup<br/>@Scheduled hourly"]
+        end
         subgraph outbox
             W["OutboxWriter<br/>requires caller's transaction"]
-            RL["OutboxRelay<br/>@Scheduled every 1 s"]
+            RL["OutboxRelay<br/>@Scheduled, 1 s after each run"]
         end
         subgraph notification
             L["ClaimEventListener<br/>logs notify claimant"]
         end
     end
 
-    subgraph PG["PostgreSQL 16 · :5433"]
-        T[("claim · claim_status_history<br/>reserve_entry · payment<br/>information_request")]
+    subgraph PG["PostgreSQL 16 · host :5433 · in compose postgres:5432"]
+        T[("domain tables<br/>claim · claim_status_history · reserve_entry<br/>payment · information_request · policy<br/>party · handler · team · document · claim_note")]
+        I[("idempotency_key")]
         O[("outbox")]
     end
 
-    K{{"Kafka · :29092<br/>claims.claim-events<br/>key = claimId"}}
+    K{{"Kafka · host :29092 · in compose kafka:9092<br/>claims.claim-events<br/>key = claimId"}}
 
     C & H & M -->|"X-User-Id + X-Role"| F
     F --> CTL
@@ -341,6 +346,9 @@ flowchart LR
     CTL --> SVC
     SVC -->|validates| SM
     SVC -->|"writes rows"| T
+    SVC -->|"submission with Idempotency-Key"| IS
+    IS -->|"same DB transaction"| I
+    IC -->|"deletes keys older than 24 h"| I
     SVC -->|"appends event"| REC
     REC --> W
     W -->|"same DB transaction"| O
